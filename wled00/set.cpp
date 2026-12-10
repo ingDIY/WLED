@@ -101,6 +101,7 @@ void handleSettingsSet(AsyncWebServerRequest *request, byte subPage)
     }
 
     strlcpy(cmDNS, request->arg(F("CM")).c_str(), 33);
+    trimString(cmDNS); // remove leading/trailing spaces (fixes #5999)
 
     apBehavior = request->arg(F("AB")).toInt();
     char oldSSID[33]; strcpy(oldSSID, apSSID);
@@ -321,6 +322,11 @@ void handleSettingsSet(AsyncWebServerRequest *request, byte subPage)
         buttons[i].pin  = hw_btn_pin;
         buttons[i].type = request->arg(be).toInt();
       }
+      #ifdef ESP8266
+      if (buttons[i].type == BTN_TYPE_ANALOG || buttons[i].type == BTN_TYPE_ANALOG_INVERTED) {
+        buttons[i].pin = -1; // ESP8266 has A0 as its only dedicated analog pin, handled without PinManager
+      } else
+      #endif
       if (buttons[i].pin >= 0 && PinManager::allocatePin(buttons[i].pin, false, PinOwner::Button)) {
         #ifdef ARDUINO_ARCH_ESP32
         // ESP32 only: check that button pin is a valid gpio
@@ -485,6 +491,7 @@ void handleSettingsSet(AsyncWebServerRequest *request, byte subPage)
     #ifndef WLED_DISABLE_ALEXA
     alexaEnabled = request->hasArg(F("AL"));
     strlcpy(alexaInvocationName, request->arg(F("AI")).c_str(), 33);
+    trimString(alexaInvocationName);
     t = request->arg(F("AP")).toInt();
     if (t >= 0 && t <= 9) alexaNumPresets = t;
     #endif
