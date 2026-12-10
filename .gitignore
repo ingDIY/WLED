@@ -17,6 +17,7 @@ __pycache__/
 /docs/ignore/
 
 esp01-update.sh
+#platformio_override.ini
 AGENTS.local.md
 platformio_release.ini
 replace_fs.py
@@ -33,5 +34,4 @@ wled-update.sh
 /wled00/wled00.ino.cpp
 /wled00/html_*.h
 /wled00/js_*.h
-
-_gsdata_/
+/wled00/json_*.h
