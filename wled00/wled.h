@@ -7,7 +7,7 @@
  */
 
 // version code in format yymmddb (b = daily build)
-#define VERSION 2612021
+#define VERSION 2612143
 
 //uncomment this if you have a "my_config.h" file you'd like to use
 //#define WLED_USE_MY_CONFIG
@@ -470,7 +470,7 @@ WLED_GLOBAL bool arlsForceMaxBri _INIT(false);                    // enable to f
   #else
   WLED_GLOBAL int dmxInputPort _INIT(1);  // some MCUs only have two UART units
   #endif
-  WLED_GLOBAL DMXInput dmxInput;
+  WLED_GLOBAL DMXInput *dmxInput _INIT(nullptr);
 #endif
 
 WLED_GLOBAL uint16_t e131Universe _INIT(1);                       // settings for E1.31 (sACN) protocol (only DMX_MODE_MULTIPLE_* can span over consequtive universes)
@@ -842,7 +842,7 @@ WLED_GLOBAL byte interfaceUpdateCallMode _INIT(CALL_MODE_INIT);
 // alexa udp
 WLED_GLOBAL String escapedMac;
 #ifndef WLED_DISABLE_ALEXA
-  WLED_GLOBAL Espalexa espalexa;
+  WLED_GLOBAL Espalexa *espalexa _INIT(nullptr);
   WLED_GLOBAL EspalexaDevice* espalexaDevice;
 #endif
 
@@ -910,6 +910,7 @@ WLED_GLOBAL WiFiUDP ntpUdp;
 WLED_GLOBAL ESPAsyncE131 e131 _INIT_N(((handleE131Packet)));
 WLED_GLOBAL ESPAsyncE131 ddp  _INIT_N(((handleE131Packet)));
 WLED_GLOBAL bool e131NewData _INIT(false);
+WLED_GLOBAL bool e131NewDataPushed _INIT(false); // the pending realtime data is a DDP frame that ended with PUSH
 
 // led fx library object
 WLED_GLOBAL WS2812FX   strip         _INIT(WS2812FX());
@@ -1024,14 +1025,14 @@ WLED_GLOBAL volatile uint8_t jsonBufferLock _INIT(0);
 
 #ifndef WLED_AP_SSID_UNIQUE
   #define WLED_SET_AP_SSID() do { \
-    strcpy_P(apSSID, PSTR(WLED_AP_SSID)); \
+    strcpy_P(apSSID, WLED_AP_SSID); \
   } while(0)
 #else
   #define WLED_SET_AP_SSID() do { \
     snprintf_P(\
       apSSID, \
       sizeof(apSSID)-1, \
-      PSTR("%s-%s"), \
+      "%s-%s", \
       WLED_BRAND, \
       escapedMac.c_str()+6 \
     ); \
@@ -1039,7 +1040,7 @@ WLED_GLOBAL volatile uint8_t jsonBufferLock _INIT(0);
 #endif
 
 //macro to convert F to const
-#define SET_F(x)  (const char*)F(x)
+#define SET_F(x)  (x)
 
 class WLED {
 public:
