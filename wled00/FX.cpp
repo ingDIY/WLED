@@ -56,7 +56,7 @@
   float    *fftBin = nullptr;
   um_data_t *um_data = getAudioData();
   volumeSmth    = *(float*)   um_data->u_data[0];
-  volumeRaw     = *(float*)   um_data->u_data[1];
+  volumeRaw     = *(int16_t*)   um_data->u_data[1];
   fftResult     =  (uint8_t*) um_data->u_data[2];
   samplePeak    = *(uint8_t*) um_data->u_data[3];
   FFT_MajorPeak = *(float*)   um_data->u_data[4];
@@ -1179,7 +1179,7 @@ void mode_running_random(void) {
   uint16_t PRNG16 = SEGENV.aux0;
 
   unsigned z = it % zoneSize;
-  bool nzone = (!z && it != SEGENV.aux1);
+  bool nzone = (!z && (it & 0xFFFF) != SEGENV.aux1);
   for (int i=SEGLEN-1; i >= 0; i--) {
     if (nzone || z >= zoneSize) {
       unsigned lastrand = PRNG16 >> 8;
@@ -1198,7 +1198,7 @@ void mode_running_random(void) {
     z++;
   }
 
-  SEGENV.aux1 = it;
+  SEGENV.aux1 = it & 0xFFFF;
 }
 static const char _data_FX_MODE_RUNNING_RANDOM[] PROGMEM = "Stream@!,Zone size;;!";
 
@@ -2379,13 +2379,24 @@ void mode_meteor() {
   if (SEGLEN <= 1) FX_FALLBACK_STATIC;
   if (!SEGENV.allocateData(SEGLEN)) FX_FALLBACK_STATIC; //allocation failed
   const bool meteorSmooth = SEGMENT.check3;
+  const bool slow = SEGMENT.check2;
   byte* trail = SEGENV.data;
 
   const unsigned meteorSize = 1 + SEGLEN / 20; // 5%
+  // custom3 is not exposed as a slider; it doubles as a one-time init flag (default c3=1 in metadata).
+  // Legacy configs predating the "# of Meteors" control may carry a leftover custom1 value, which would
+  // render an unexpected meteor count. If custom3 is not 1, treat the config as legacy: reset custom1 to
+  // 0 (single meteor) and mark custom3=1 so this migration runs only once.
+  if (SEGMENT.custom3 != 1) {
+    SEGMENT.custom1 = 0;
+    SEGMENT.custom3 = 1;
+  }
+  // clamp to SEGLEN so meteors get distinct start indices on very short segments (avoids duplicates)
+  const unsigned numMeteors = min((unsigned)(1 + (SEGMENT.custom1 >> 5)), (unsigned)SEGLEN); // 1..8 meteors
   uint16_t meteorstart;
   if(meteorSmooth) meteorstart = map((SEGENV.step >> 6 & 0xFF), 0, 255, 0, SEGLEN -1);
   else {
-    unsigned counter = strip.now * ((SEGMENT.speed >> 2) + 8);
+    unsigned counter = strip.now * (slow ? (SEGMENT.speed >> 4) + 1 : (SEGMENT.speed >> 2) + 8);
     meteorstart = (counter * SEGLEN) >> 16;
   }
 
@@ -2417,29 +2428,31 @@ void mode_meteor() {
     }
   }
 
-  // draw meteor
-  for (unsigned j = 0; j < meteorSize; j++) {
-    unsigned index = (meteorstart + j) % SEGLEN;
-    if(meteorSmooth) {
+  // draw meteor(s), evenly spaced along the strip
+  for (unsigned m = 0; m < numMeteors; m++) {
+    unsigned start = (meteorstart + m * SEGLEN / numMeteors) % SEGLEN;
+    for (unsigned j = 0; j < meteorSize; j++) {
+      unsigned index = (start + j) % SEGLEN;
+      if (meteorSmooth) {
         trail[index] = max;
         uint32_t col = SEGMENT.check1 ? SEGMENT.color_from_palette(index, true, false, 0, trail[index]) : SEGMENT.color_from_palette(trail[index], false, true, 255);
         SEGMENT.setPixelColor(index, col);
-    }
-    else{
-      int idx = 255;
-      int i = trail[index] = max;
-      if (!SEGMENT.check1) {
-        i = map(index,0,SEGLEN,0,max);
-        idx = 0;
+      } else {
+        int idx = 255;
+        int i = trail[index] = max;
+        if (!SEGMENT.check1) {
+          i = map(index,0,SEGLEN,0,max);
+          idx = 0;
+        }
+        uint32_t col = SEGMENT.color_from_palette(i, false, false, idx, 255); // full brightness
+        SEGMENT.setPixelColor(index, col);
       }
-      uint32_t col = SEGMENT.color_from_palette(i, false, false, idx, 255); // full brightness
-      SEGMENT.setPixelColor(index, col);
     }
   }
 
-  SEGENV.step += SEGMENT.speed +1;
+  SEGENV.step += (slow ? SEGMENT.speed >> 3 : SEGMENT.speed) + 1;
 }
-static const char _data_FX_MODE_METEOR[] PROGMEM = "Meteor@!,Trail,,,,Gradient,,Smooth;;!;1";
+static const char _data_FX_MODE_METEOR[] PROGMEM = "Meteor@!,Trail,# of Meteors,,,Gradient,Slow,Smooth;;!;1;c1=0,c3=1";
 
 
 //Railway Crossing / Christmas Fairy lights
@@ -3150,8 +3163,8 @@ static const char _data_FX_MODE_ROLLINGBALLS[] PROGMEM = "Rolling Balls@!,# of b
 *   aux1 is the main counter for timing.
 */
 typedef struct PacManChars {
-  signed    pos;
-  signed    topPos;     // LED position of farthest PacMan has moved
+  int       pos;
+  int       topPos;     // LED position of farthest PacMan has moved
   uint32_t  color;
   bool      direction;  // true = moving away from first LED
   bool      blue;       // used for ghosts only
@@ -3159,16 +3172,16 @@ typedef struct PacManChars {
 } pacmancharacters_t;
 
 static void mode_pacman(void) {
-  constexpr unsigned ORANGEYELLOW = 0xFFCC00;
-  constexpr unsigned PURPLEISH    = 0xB000B0;
-  constexpr unsigned ORANGEISH    = 0xFF8800;
-  constexpr unsigned WHITEISH     = 0x999999;
-  constexpr unsigned PACMAN = 0;   // PacMan is character[0]
+  constexpr uint32_t ORANGEYELLOW = 0xFFCC00;
+  constexpr uint32_t PURPLEISH    = 0xB000B0;
+  constexpr uint32_t ORANGEISH    = 0xFF8800;
+  constexpr uint32_t WHITEISH     = 0x999999;
+  constexpr uint32_t PACMAN = 0;   // PacMan is character[0]
   constexpr uint32_t ghostColors[] = {RED, PURPLEISH, CYAN, ORANGEISH};
 
-  unsigned maxPowerDots = min(SEGLEN / 10U, 255U);  // cap the max so packed state fits in 8 bits
-  unsigned numPowerDots = map(SEGMENT.intensity, 0, 255, 1, maxPowerDots);
-  unsigned numGhosts = map(SEGMENT.custom3, 0, 31, 2, 8);
+  uint32_t maxPowerDots = min(SEGLEN / 10U, 255U);  // cap the max so packed state fits in 8 bits
+  uint32_t numPowerDots = map(SEGMENT.intensity, 0, 255, 1, maxPowerDots);
+  uint32_t numGhosts = map(SEGMENT.custom3, 0, 31, 2, 8);
   bool smearMode = SEGMENT.check2;
 
   // Pack two 8-bit values into one 16-bit field (stored in SEGENV.aux0)
@@ -3177,7 +3190,7 @@ static void mode_pacman(void) {
   SEGENV.aux0 = combined_value;
 
   // Allocate segment data
-  unsigned dataSize = sizeof(pacmancharacters_t) * (numGhosts + maxPowerDots + 1);    // +1 is the PacMan character
+  uint32_t dataSize = sizeof(pacmancharacters_t) * (numGhosts + maxPowerDots + 1);    // +1 is the PacMan character
   if (SEGLEN <= 16 + (2*numGhosts) || !SEGENV.allocateData(dataSize)) FX_FALLBACK_STATIC;
   pacmancharacters_t *character = reinterpret_cast<pacmancharacters_t *>(SEGENV.data);
 
@@ -3185,7 +3198,7 @@ static void mode_pacman(void) {
   // On first call (or after settings change), `topPos` is not known yet, so fall back to the full segment length in that case.
   int maxBlinkPos = (SEGENV.call == 0) ? (int)SEGLEN - 1 : character[PACMAN].topPos;
   if (maxBlinkPos < 20) maxBlinkPos = 20;
-  int startBlinkingGhostsLED = (SEGLEN < 64)
+  int startBlinkingGhostsLED = (SEGLEN < 64U)
     ? (int)SEGLEN / 3
     : map(SEGMENT.custom1, 0, 255, 20, maxBlinkPos);
 
@@ -3199,19 +3212,19 @@ static void mode_pacman(void) {
     character[PACMAN].blue = false;
 
     // Initialize ghosts with alternating colors
-    for (int i = 1; i <= numGhosts; i++) {
+    for (uint32_t i = 1; i <= numGhosts; i++) {
       character[i].color = ghostColors[(i-1) % 4];
-      character[i].pos = -2 * (i + 1);
+      character[i].pos = -2 * int32_t(i + 1);
       character[i].direction = true;
       character[i].blue = false;
     }
 
     // Initialize power dots
-    for (int i = 0; i < numPowerDots; i++) {
+    for (uint32_t i = 0; i < numPowerDots; i++) {
       character[i + numGhosts + 1].color = ORANGEYELLOW;
       character[i + numGhosts + 1].eaten = false;
     }
-    character[numGhosts + 1].pos = SEGLEN - 1;  // Last power dot at end
+    character[numGhosts + 1].pos = int32_t(SEGLEN - 1);  // Last power dot at end
   }
 
   if (strip.now > SEGENV.step) {
@@ -3225,50 +3238,50 @@ static void mode_pacman(void) {
   // Draw white dots in front of PacMan if option selected
   if (SEGMENT.check1) {
     int step = SEGMENT.check3 ? 1 : 2;  // Compact or spaced dots
-    for (int i = SEGLEN - 1; i > character[PACMAN].topPos; i -= step) {
+    for (int i = (int32_t)(SEGLEN - 1); i > character[PACMAN].topPos; i -= step) {
       SEGMENT.setPixelColor(i, WHITEISH);
     }
   }
 
   // Update power dot positions dynamically
   uint32_t everyXLeds = (((uint32_t)SEGLEN - 10U) << 8) / numPowerDots;    // Fixed-point spacing for power dots: use 32-bit math to avoid overflow on long segments.
-  for (int i = 1; i < numPowerDots; i++) {
-    character[i + numGhosts + 1].pos = 10 + ((i * everyXLeds) >> 8);
+  for (uint32_t i = 1; i < numPowerDots; i++) {
+    character[i + numGhosts + 1].pos = int32_t(10 + ((i * everyXLeds) >> 8));
   }
 
   // Blink power dots every 10 ticks
-  if (SEGENV.aux1 % 10 == 0) {
+  if (SEGENV.aux1 % 10U == 0) {
     uint32_t dotColor = (character[numGhosts + 1].color == ORANGEYELLOW) ? BLACK : ORANGEYELLOW;
-    for (int i = 0; i < numPowerDots; i++) {
+    for (uint32_t i = 0; i < numPowerDots; i++) {
       character[i + numGhosts + 1].color = dotColor;
     }
   }
 
   // Blink blue ghosts when nearing start
-  if (SEGENV.aux1 % 15 == 0 && character[1].blue && character[PACMAN].pos <= startBlinkingGhostsLED) {
+  if (SEGENV.aux1 % 15U == 0 && character[1].blue && character[PACMAN].pos <= startBlinkingGhostsLED) {
     uint32_t ghostColor = (character[1].color == BLUE) ? WHITEISH : BLUE;
-    for (int i = 1; i <= numGhosts; i++) {
+    for (uint32_t i = 1; i <= numGhosts; i++) {
       character[i].color = ghostColor;
     }
   }
 
   // Draw uneaten power dots
-  for (int i = 0; i < numPowerDots; i++) {
-    if (!character[i + numGhosts + 1].eaten && (unsigned)character[i + numGhosts + 1].pos < SEGLEN) {
+  for (uint32_t i = 0; i < numPowerDots; i++) {
+    if (!character[i + numGhosts + 1].eaten && (uint32_t)character[i + numGhosts + 1].pos < SEGLEN) {
       SEGMENT.setPixelColor(character[i + numGhosts + 1].pos, character[i + numGhosts + 1].color);
     }
   }
 
   // Check if PacMan ate a power dot
-  for (int j = 0; j < numPowerDots; j++) {
+  for (uint32_t j = 0; j < numPowerDots; j++) {
     auto &dot = character[j + numGhosts + 1];
     if (character[PACMAN].pos == dot.pos && !dot.eaten) {
       // Reverse all characters - PacMan now chases ghosts
-      for (int i = 0; i <= numGhosts; i++) {
+      for (uint32_t i = 0; i <= numGhosts; i++) {
         character[i].direction = false;
       }
       // Turn ghosts blue
-      for (int i = 1; i <= numGhosts; i++) {
+      for (uint32_t i = 1; i <= numGhosts; i++) {
         character[i].color = BLUE;
         character[i].blue = true;
       }
@@ -3280,17 +3293,17 @@ static void mode_pacman(void) {
   // Reset when PacMan reaches start with blue ghosts
   if (character[1].blue && character[PACMAN].pos <= 0) {
     // Reverse direction back
-    for (int i = 0; i <= numGhosts; i++) {
+    for (uint32_t i = 0; i <= numGhosts; i++) {
       character[i].direction = true;
     }
     // Reset ghost colors
-    for (int i = 1; i <= numGhosts; i++) {
+    for (uint32_t i = 1; i <= numGhosts; i++) {
       character[i].color = ghostColors[(i-1) % 4];
       character[i].blue = false;
     }
     // Reset power dots if last one was eaten
     if (character[numGhosts + 1].eaten) {
-      for (int i = 0; i < numPowerDots; i++) {
+      for (uint32_t i = 0; i < numPowerDots; i++) {
         character[i + numGhosts + 1].eaten = false;
       }
       character[PACMAN].topPos = 0;    // set the top position of PacMan to LED 0 (beginning of the segment)
@@ -3298,24 +3311,24 @@ static void mode_pacman(void) {
   }
 
   // Update and draw characters based on speed setting
-  bool updatePositions = (SEGENV.aux1 % map(SEGMENT.speed, 0, 255, 15, 1) == 0);
+  bool updatePositions = (SEGENV.aux1 % uint32_t(map(SEGMENT.speed, 0, 255, 15, 1)) == 0);
 
   // update positions of characters if it's time to do so
   if (updatePositions) {
     character[PACMAN].pos += character[PACMAN].direction ? 1 : -1;
-    for (int i = 1; i <= numGhosts; i++) {
+    for (uint32_t i = 1; i <= numGhosts; i++) {
       character[i].pos += character[i].direction ? 1 : -1;
     }
   }
 
   // Draw PacMan
-  if ((unsigned)character[PACMAN].pos < SEGLEN) {
+  if ((uint32_t)character[PACMAN].pos < SEGLEN) {
     SEGMENT.setPixelColor(character[PACMAN].pos, character[PACMAN].color);
   }
 
   // Draw ghosts
-  for (int i = 1; i <= numGhosts; i++) {
-    if ((unsigned)character[i].pos < SEGLEN) {
+  for (uint32_t i = 1; i <= numGhosts; i++) {
+    if ((uint32_t)character[i].pos < SEGLEN) {
       SEGMENT.setPixelColor(character[i].pos, character[i].color);
     }
   }
@@ -3500,7 +3513,7 @@ void candle(bool multi)
   if (multi && SEGLEN > 1) {
     //allocate segment data
     unsigned dataSize = sizeof(uint32_t) + max(1, (int)SEGLEN -1) *3;
-    if (!SEGENV.allocateData(dataSize)) candle(false); //allocation failed
+    if (!SEGENV.allocateData(dataSize)) { candle(false); return; } //allocation failed: single candle uses only the 4-byte timestamp
   } else {
     unsigned dataSize = sizeof(uint32_t); // for last call timestamp
     if (!SEGENV.allocateData(dataSize)) FX_FALLBACK_STATIC; //allocation failed
@@ -4181,21 +4194,19 @@ void mode_pacifica()
 {
   uint32_t nowOld = strip.now;
 
-  CRGBPalette16 pacifica_palette_1 =
+  static const TProgmemRGBPalette16 pacifica_palette_1_p PROGMEM =
     { 0x002229, 0x001E2F, 0x001934, 0x001938, 0x00143F, 0x001443, 0x00B047, 0x00B04C,  // note: palettes are gamma inverted using gamma 2.0 to get closer to pre 16.0 looks
       0x00004F, 0x000054, 0x000062, 0x00006F, 0x00007A, 0x000085, 0x47938A, 0x64D08E };
-  CRGBPalette16 pacifica_palette_2 =
+  static const TProgmemRGBPalette16 pacifica_palette_2_p PROGMEM =
     { 0x002229, 0x001E2F, 0x001934, 0x001938, 0x00143F, 0x001443, 0x00B047, 0x00B04C,
       0x00004F, 0x000054, 0x000062, 0x00006F, 0x00007A, 0x000085, 0x369B90, 0x4FDC9B };
-  CRGBPalette16 pacifica_palette_3 =
+  static const TProgmemRGBPalette16 pacifica_palette_3_p PROGMEM =
     { 0x00142C, 0x00193B, 0x002247, 0x002551, 0x002C5A, 0x002F63, 0x00346B, 0x003671,
       0x003B78, 0x003F7F, 0x00478E, 0x004D9C, 0x0054A9, 0x005AB4, 0x3F7FDC, 0x5A9CFF };
 
-  if (SEGMENT.palette) {
-    pacifica_palette_1 = SEGPALETTE;
-    pacifica_palette_2 = SEGPALETTE;
-    pacifica_palette_3 = SEGPALETTE;
-  }
+  CRGBPalette16 pacifica_palette_1 = SEGMENT.palette ? SEGPALETTE : CRGBPalette16(pacifica_palette_1_p);
+  CRGBPalette16 pacifica_palette_2 = SEGMENT.palette ? SEGPALETTE : CRGBPalette16(pacifica_palette_2_p);
+  CRGBPalette16 pacifica_palette_3 = SEGMENT.palette ? SEGPALETTE : CRGBPalette16(pacifica_palette_3_p);
 
   // Increment the four "color index start" counters, one for each wave layer.
   // Each is incremented at a different speed, and the speeds vary over time.
@@ -5081,6 +5092,153 @@ void mode_FlowStripe(void) {
 } // mode_FlowStripe()
 static const char _data_FX_MODE_FLOWSTRIPE[] PROGMEM = "Flow Stripe@Hue speed,Effect speed;;!;pal=11";
 
+
+/*
+*  Morse Code by Bob Loeffler (#5252) - size optimized and extended by @dedehai
+*  Adapted from code by automaticaddison.com and optimized using claude.ai
+*/
+
+// Bit manipulation macros
+#define SET_BIT8(arr, i) ((arr)[(i) >> 3] |= (1 << ((i) & 7)))
+#define GET_BIT8(arr, i) (((arr)[(i) >> 3] & (1 << ((i) & 7))) != 0)
+
+// Morse lookup as a binary tree: the index in the char array is the morse code (0 = dot, 1 = dash) with a leading "1"
+// for example the second char is 'E' at index 2 (binary 10), discard the "1" -> 0 (dot)
+// Finding the Morse code for a character can be done by finding the index using strchr()
+// Tree structure: the char at index i has its "dot" child at 2i and its "dash" child at 2i+1
+static const char morseTree[] PROGMEM =
+  "  ETIANMSURWDKGO" "HVF L PJBXCYZQ  " "54 3   2& +    1" "6=/   ( 7   8 90" // note: 16-char block strings are concatenated at compile time
+  "            ?   " "     .    @   ' " " -         ! )  " "   ,    :";
+
+#define MORSE_MAX_LEN  1023
+#define MORSE_WORD_GAP 7    // 7 empty pixels in a row mark the end of a word
+
+struct MorseData {
+  uint16_t hash;                               // detects text / option changes
+  uint16_t length;                             // pattern length in pixels
+  uint8_t  words;                              // word count (for color spacing)
+  uint8_t  bits[(MORSE_MAX_LEN + 7) / 8];      // 1 bit per pixel
+};
+
+// Append 'count' pixels (lit or empty) to the pattern
+static void morse_put(MorseData &m, bool on, uint8_t count) {
+  while (count-- && m.length < MORSE_MAX_LEN) {
+    if (on) SET_BIT8(m.bits, m.length);
+    m.length++;
+  }
+}
+
+// Append one character; idx = index of the character in morseTree
+static void morse_addchar(MorseData &m, uint8_t idx) {
+  uint8_t bit = 0x40;
+  while (!(idx & bit)) bit >>= 1;               // skip to the leading 1 (marker bit)
+  while (bit >>= 1) {                           // one pass per dot/dash
+    morse_put(m, true, (idx & bit) ? 3 : 1);    // dot = 1 pixel, dash = 3 pixels
+    morse_put(m, false, 1);                     // 1 gap between elements
+  }
+  morse_put(m, false, 2);                       // +2 = 3 gaps between letters
+}
+
+static void mode_morsecode(void) {
+  if (SEGLEN < 1) FX_FALLBACK_STATIC;
+  if (!SEGENV.allocateData(sizeof(MorseData))) FX_FALLBACK_STATIC;
+  MorseData *m = reinterpret_cast<MorseData*>(SEGENV.data);
+
+  // Get the text to display
+  char text[WLED_MAX_SEGNAME_LEN+1];
+  if (SEGMENT.name && *SEGMENT.name) strlcpy(text, SEGMENT.name, sizeof(text));
+  else strcpy_P(text, "I Love WLED!");
+
+  // 16-bit hash of text + option flags decides whether to rebuild the pattern
+  uint16_t hash = SEGMENT.check2 | (SEGMENT.check3 << 1);
+  for (const char *c = text; *c; c++) hash = hash * 33 + *c;
+
+  // ---- Build the pattern (first call, or text/options changed) ----
+  if (SEGENV.call == 0 || hash != m->hash) {
+    m->hash = hash;
+    m->length = 0;
+    memset(m->bits, 0, sizeof(m->bits));
+    uint8_t words = 1;
+
+    for (const char *c = text; *c && m->length <= MORSE_MAX_LEN - 24; c++) {
+      char ch = toupper(*c);
+      if (ch == ' ') {                                  // 3 gaps after the letter + 4 = 7 between words
+        words++;
+        morse_put(*m, false, 4);
+        continue;
+      }
+      if (!isalnum(ch) && !SEGMENT.check2) continue;    // punctuation is optional
+      uint8_t idx = 0;
+      for (uint8_t i = 2; i < sizeof(morseTree) - 1; i++) {
+        if ((char)pgm_read_byte(&morseTree[i]) == ch) { idx = i; break; }
+      }
+      if (!idx) continue;                               // skip characters not in the morseTree
+      morse_addchar(*m, idx);
+    }
+
+    if (SEGMENT.check3) morse_addchar(*m, 42);          // end of message ".-.-."
+    morse_put(*m, false, MORSE_WORD_GAP+4);             // double word gap at end of message
+    m->words = words;
+    SEGENV.aux0 = 0;                                    // restart
+  }
+
+  // Timing: advance one step per tick
+  uint32_t it = strip.now / (50 + (255 - SEGMENT.speed) * 3);
+  if (SEGENV.step != it) { SEGENV.aux0++; SEGENV.step = it; }
+
+  const uint16_t length = m->length;                  // length of the Morse code pattern in pixels
+  const uint16_t scroll      = SEGENV.aux0 % length;  // pattern index currently shown on pixel 0
+  const uint8_t  wordSpacing = 255 / m->words;        // spread word colors evenly
+  const uint8_t  hueStep     = SEGMENT.custom3;       // hue change per pixel, 0 = color by word
+  const bool     useWheel    = SEGMENT.palette > 0;   // otherwise use the selected palette
+
+  // Flash mode: whole strip blinks the message
+  if (SEGMENT.check1) {
+    for (int i = 0; i < SEGLEN; i++) {
+      uint8_t colorPos;
+      colorPos = i * hueStep;
+      bool lightUp = GET_BIT8(m->bits, SEGENV.aux0 % length);
+      SEGMENT.setPixelColor(i, lightUp ? SEGMENT.color_wheel(colorPos) : BLACK);
+    }
+    return;
+  }
+  // Scroll mode: paint the message onto the strip with scrolling
+  SEGMENT.fill(BLACK);
+  int word = 0;
+  int emptyRun = 0;
+
+  for (uint16_t index = 0; index < length; index++) {
+    if (!GET_BIT8(m->bits, index)) {
+      emptyRun++;
+      if (emptyRun == MORSE_WORD_GAP) word++; // word gap detected, count word (for coloring below)
+      continue; // skip non-lit pixels
+    }
+    emptyRun = 0;
+
+    // Scrolling means pattern index N is shown on pixel (N - scroll), wrapped around.
+    // If the strip is longer than the pattern, the pattern repeats every 'length' pixels.
+    int firstPixel = (index + length - scroll) % length;
+
+    for (int pixel = firstPixel; pixel < SEGLEN; pixel += length) {
+      uint8_t colorPos;
+
+      if (hueStep == 0) {                           // color by word: each word gets its own color
+        colorPos = word * wordSpacing;
+        if (useWheel) colorPos += SEGENV.aux0 / 4;  // slowly cycle the hue
+      } else {                                      // gradient along the strip, hueStep per pixel
+        colorPos = pixel * hueStep;
+        if (useWheel) colorPos += SEGENV.aux0;      // cycle the hue as it scrolls
+      }
+
+      SEGMENT.setPixelColor(pixel, SEGMENT.color_wheel(colorPos)); // uses HSV color if pal=0, use palette otherwise
+    }
+  }
+}
+static const char _data_FX_MODE_MORSECODE[] PROGMEM = "Morse Code@!,,,,Color,Flash,Punctuation,EndOfMessage;;!;1;sx=192,c3=0,o2=1";
+
+#undef SET_BIT8
+#undef GET_BIT8
+
 /*
   Shimmer effect: moves a gradient with optional modulators across the strip at a given interval, up to 60 seconds
   It can be used as an overlay to other effects or standalone
@@ -5157,6 +5315,54 @@ static const char _data_FX_MODE_SHIMMER[] PROGMEM = "Shimmer@Speed,Interval,Size
 //***************************  2D routines  ***********************************
 
 
+/////////////////////////////
+//    2D Analog Clock      //
+/////////////////////////////
+void mode_2DAnalogClock(void) {                  // By Andras Fekete (bandi13)
+  if (!strip.isMatrix || !SEGMENT.is2D()) FX_FALLBACK_STATIC; // not a 2D set-up
+  const int cols = SEG_W;
+  const int rows = SEG_H;
+
+  // use odd sized circle, to have a well-defined center pixel
+  const int centerX = (cols - 1) / 2;
+  const int centerY = (rows - 1) / 2;
+
+  const int radius = min(centerX, centerY);
+  const bool soft = radius > 6 && SEGMENT.check2;
+
+  SEGMENT.fadeToBlackBy(240);
+  SEGMENT.drawCircle(centerX, centerY, radius, DARKGREY, soft);
+  if (radius > 8) SEGMENT.drawCircle(centerX, centerY, radius-1, DARKGREY, soft); // thicker circle
+
+  unsigned hoursInDay =  hour(localTime) % 12;  // analog clock is always 12 hours not 24 hours
+  unsigned minutesInDay = minute(localTime);
+  unsigned secondsInDay = second(localTime);
+
+  float hourAngle = radians(30.0f * (hoursInDay + minutesInDay / 60.0f) - 90.0f);
+  int hourLen = radius / 2;
+  int hourX = centerX + hourLen * cos_t(hourAngle);
+  int hourY = centerY + hourLen * sin_t(hourAngle);
+
+  float minuteAngle = radians(6.0f * (minutesInDay + secondsInDay / 60.0f) - 90.0f);
+  int minuteLen = (radius * 7) / 10;
+  int minuteX = centerX + minuteLen * cos_t(minuteAngle);
+  int minuteY = centerY + minuteLen * sin_t(minuteAngle);
+
+  if (SEGMENT.check1) {
+    float secondAngle = radians(6.0f * secondsInDay - 90.0f);
+    int secondLen = (radius * 9) / 10;
+    int secondX = centerX + secondLen * cos_t(secondAngle);
+    int secondY = centerY + secondLen * sin_t(secondAngle);
+    SEGMENT.drawLine(centerX, centerY, secondX, secondY, SEGCOLOR(2) != BLACK ? SEGCOLOR(2) : BLUE, soft);
+  }
+
+  SEGMENT.drawLine(centerX, centerY, minuteX, minuteY, SEGCOLOR(1) != BLACK ? SEGCOLOR(1) : GREEN, soft);
+  SEGMENT.drawLine(centerX, centerY, hourX, hourY, SEGCOLOR(0) != BLACK ? SEGCOLOR(0) : RED, soft);
+
+} // mode_2DAnalogClock()
+static const char _data_FX_MODE_2DANALOGCLOCK[] PROGMEM = "Analog Clock 2D@,,,,,Seconds,Soft;Hour,Minute,Second;;2;o1=1,o2=1";
+
+
 // Black hole
 void mode_2DBlackHole(void) {            // By: Stepko https://editor.soulmatelights.com/gallery/1012 , Modified by: Andrew Tuline
   if (!strip.isMatrix || !SEGMENT.is2D()) FX_FALLBACK_STATIC; // not a 2D set-up
@@ -5193,8 +5399,8 @@ static const char _data_FX_MODE_2DBLACKHOLE[] PROGMEM = "Black Hole@Fade rate,Ou
 void mode_2DColoredBursts() {              // By: ldirko   https://editor.soulmatelights.com/gallery/819-colored-bursts , modified by: Andrew Tuline
   if (!strip.isMatrix || !SEGMENT.is2D()) FX_FALLBACK_STATIC; // not a 2D set-up
 
-  const int cols = SEG_W;
-  const int rows = SEG_H;
+  const int cols = min(SEG_W, 256U);  // prevents beatsin8_t parameter rollover when cols or rows > 256
+  const int rows = min(SEG_H, 256U);
 
   if (SEGENV.call == 0) {
     SEGENV.aux0 = 0; // start with red hue
@@ -5203,33 +5409,33 @@ void mode_2DColoredBursts() {              // By: ldirko   https://editor.soulma
   bool dot = SEGMENT.check3;
   bool grad = SEGMENT.check1;
 
-  byte numLines = SEGMENT.intensity/16 + 1;
+  unsigned numLines = SEGMENT.intensity/16 + 1;
 
   SEGENV.aux0++;  // hue
   SEGMENT.fadeToBlackBy(40 - SEGMENT.check2 * 8);
   for (size_t i = 0; i < numLines; i++) {
-    byte x1 = beatsin8_t(2 + SEGMENT.speed/16, 0, (cols - 1));
-    byte x2 = beatsin8_t(1 + SEGMENT.speed/16, 0, (rows - 1));
-    byte y1 = beatsin8_t(5 + SEGMENT.speed/16, 0, (cols - 1), 0, i * 24);
-    byte y2 = beatsin8_t(3 + SEGMENT.speed/16, 0, (rows - 1), 0, i * 48 + 64);
+    unsigned x1 = beatsin8_t(2 + SEGMENT.speed/16, 0, (cols - 1));
+    unsigned x2 = beatsin8_t(1 + SEGMENT.speed/16, 0, (rows - 1));
+    unsigned y1 = beatsin8_t(5 + SEGMENT.speed/16, 0, (cols - 1), 0, i * 24);
+    unsigned y2 = beatsin8_t(3 + SEGMENT.speed/16, 0, (rows - 1), 0, i * 48 + 64);
     uint32_t color = ColorFromPalette(SEGPALETTE, i * 255 / numLines + (SEGENV.aux0&0xFF), 255, LINEARBLEND);
 
-    byte xsteps = abs8(x1 - y1) + 1;
-    byte ysteps = abs8(x2 - y2) + 1;
-    byte steps = xsteps >= ysteps ? xsteps : ysteps;
+    unsigned xsteps = abs(int(x1) - int(y1)) + 1;
+    unsigned ysteps = abs(int(x2) - int(y2)) + 1;
+    unsigned steps = xsteps >= ysteps ? xsteps : ysteps;
     //Draw gradient line
     for (size_t j = 1; j <= steps; j++) {
-      uint8_t rate = j * 255 / steps;
-      byte dx = lerp8by8(x1, y1, rate);
-      byte dy = lerp8by8(x2, y2, rate);
+      uint32_t rate = j * 255 / steps;
+      int dx = lerp16by8(x1, y1, rate);
+      int dy = lerp16by8(x2, y2, rate);
       //SEGMENT.setPixelColorXY(dx, dy, grad ? color_fade(color, (255-rate), true) : color); // use addPixelColorXY for different look
       SEGMENT.addPixelColorXY(dx, dy, color); // use setPixelColorXY for different look
       if (grad) SEGMENT.fadePixelColorXY(dx, dy, rate);
     }
 
     if (dot) { //add white point at the ends of line
-      SEGMENT.setPixelColorXY(x1, x2, WHITE);
-      SEGMENT.setPixelColorXY(y1, y2, DARKSLATEGRAY);
+      SEGMENT.setPixelColorXY(int(x1), int(x2), WHITE);
+      SEGMENT.setPixelColorXY(int(y1), int(y2), DARKSLATEGRAY);
     }
   }
   SEGMENT.blur(SEGMENT.custom3>>1, SEGMENT.check2);
@@ -5282,7 +5488,7 @@ void mode_2DDNASpiral() {               // By: ldirko  https://editor.soulmateli
     if ((i + ms / 8) & 3) {
       // draw a gradient line between x and x1
       x = x / 2; x1 = x1 / 2;
-      unsigned steps = abs8(x - x1) + 1;
+      unsigned steps = abs(x - x1) + 1;
       bool positive = (x1 >= x);                         // direction of drawing
       for (size_t k = 1; k <= steps; k++) {
         unsigned rate = k * 255 / steps;
@@ -5346,10 +5552,13 @@ void mode_2Dfirenoise(void) {               // firenoise2d. By Andrew Tuline. Ye
   unsigned yscale = SEGMENT.speed*8;
   unsigned indexx = 0;
 
-  CRGBPalette16 pal = SEGMENT.check1 ? SEGPALETTE : CRGBPalette16(CRGB::Black,     CRGB::Black,      CRGB::Black,  CRGB::Black,
-                                                                  CRGB::Red,       CRGB::Red,        CRGB::Red,    CRGB::DarkOrange,
-                                                                  CRGB::DarkOrange,CRGB::DarkOrange, CRGB::Orange, CRGB::Orange,
-                                                                  CRGB::Yellow,    CRGB::Orange,     CRGB::Yellow, CRGB::Yellow);
+  static const TProgmemRGBPalette16 fire_palette_p PROGMEM = {
+    CRGB::Black,      CRGB::Black,      CRGB::Black,  CRGB::Black,
+    CRGB::Red,        CRGB::Red,        CRGB::Red,    CRGB::DarkOrange,
+    CRGB::DarkOrange, CRGB::DarkOrange, CRGB::Orange, CRGB::Orange,
+    CRGB::Yellow,     CRGB::Orange,     CRGB::Yellow, CRGB::Yellow
+  };
+  CRGBPalette16 pal = SEGMENT.check1 ? SEGPALETTE : CRGBPalette16(fire_palette_p);
   for (int j=0; j < cols; j++) {
     for (int i=0; i < rows; i++) {
       indexx = perlin8(j*yscale*rows/255, i*xscale+strip.now/4);                                               // We're moving along our Perlin map.
@@ -5792,6 +6001,7 @@ void mode_2Dmetaballs(void) {   // Metaballs by Stefan Petrick. Cannot have one 
   // and one Lissajou function
   int x1 = beatsin8_t(23 * speed, 0, cols-1);
   int y1 = beatsin8_t(28 * speed, 0, rows-1);
+  int baseDist = (max(cols, rows) <= 32) ? 1000 : (max(cols, rows) <= 48) ? 1800: 4800; // use larger distance calibration for big panels
 
   for (int y = 0; y < rows; y++) {
     for (int x = 0; x < cols; x++) {
@@ -5810,7 +6020,7 @@ void mode_2Dmetaballs(void) {   // Metaballs by Stefan Petrick. Cannot have one 
       dist += sqrt32_bw((dx * dx) + (dy * dy));
 
       // inverse result
-      int color = dist ? 1000 / dist : 255;
+      int color = dist ? baseDist / dist : 255;
 
       // map color between thresholds
       if (color > 0 and color < 60) {
@@ -5852,31 +6062,42 @@ static const char _data_FX_MODE_2DNOISE[] PROGMEM = "Noise2D@!,Scale;;!;2";
 //////////////////////////////
 //     2D Plasma Ball       //
 //////////////////////////////
-void mode_2DPlasmaball(void) {                   // By: Stepko https://editor.soulmatelights.com/gallery/659-plasm-ball , Modified by: Andrew Tuline
+void mode_2DPlasmaball(void) {                   // By: Stepko https://editor.soulmatelights.com/gallery/659-plasm-ball , Modified by: Andrew Tuline, optimized by: softhack007
   if (!strip.isMatrix || !SEGMENT.is2D()) FX_FALLBACK_STATIC; // not a 2D set-up
 
   const int cols = SEG_W;
-  const int rows = SEG_H;
+  const int rows = min(SEG_H, 256U); // effect does not support more than 256 pixel rows
+  uint8_t noisebuf[256];
+
+  unsigned noiseInterval=30;
+  // scale noise interval down for larger dimensions, so the look stays similar to 28x28
+  const unsigned minDim = min(cols,rows);
+  if (minDim > 28) {
+    noiseInterval = (30 * 28 + 15) / minDim;         // scale interval so that 30 * 28 = noiseInterval * minDim
+    noiseInterval = constrain(noiseInterval, 5, 32); // keep the result in a useful range
+  }
 
   SEGMENT.fadeToBlackBy(SEGMENT.custom1>>2);
   uint_fast32_t t = (strip.now * 8) / (256 - SEGMENT.speed);  // optimized to avoid float
-  for (int i = 0; i < cols; i++) {
-    unsigned thisVal = perlin8(i * 30, t, t);
-    unsigned thisMax = map(thisVal, 0, 255, 0, cols-1);
-    for (int j = 0; j < rows; j++) {
-      unsigned thisVal_ = perlin8(t, j * 30, t);
-      unsigned thisMax_ = map(thisVal_, 0, 255, 0, rows-1);
-      int x = (i + thisMax_ - cols / 2);
-      int y = (j + thisMax - cols / 2);
-      int cx = (i + thisMax_);
-      int cy = (j + thisMax);
 
-      SEGMENT.addPixelColorXY(i, j, ((x - y > -2) && (x - y < 2)) ||
-                                    ((cols - 1 - x - y) > -2 && (cols - 1 - x - y < 2)) ||
-                                    (cols - cx == 0) ||
-                                    (cols - 1 - cx == 0) ||
-                                    ((rows - cy == 0) ||
-                                    (rows - 1 - cy == 0)) ? ColorFromPalette(SEGPALETTE, beat8(5), thisVal, LINEARBLEND) : CRGB::Black);
+  // cache for inner loop noise, so we avoid calculating the same values for each row
+  for (int j = 0; j < rows; j++) noisebuf[j] = perlin8(t, j * noiseInterval, t);
+
+  for (int i = 0; i < cols; i++) {
+    unsigned colNoise = perlin8(i * noiseInterval, t, t);
+    int yShift = map(colNoise, 0, 255, 0, rows-1);        // column-driven wobble moves lines vertically
+    for (int j = 0; j < rows; j++) {
+      unsigned rowNoise = noisebuf[j];                    // use cached noise - 50% speedup
+      int xShift = map(rowNoise, 0, 255, 0, cols-1);      // row-driven wobble moves lines horizontally
+      // position relative to the panel center (plus wobble)
+      int dx = i + xShift - cols;
+      int dy = j + yShift - rows;
+
+      bool isLit = (abs(dx - dy) < 2) ||
+                   (abs(dx + dy + 1) < 2) ||
+                   (dx == 0) || (dx == -1) ||
+                   (dy == 0) || (dy == -1);
+      if (isLit) SEGMENT.addPixelColorXY(i, j, ColorFromPalette(SEGPALETTE, beat8(5), colNoise, LINEARBLEND)); // optimization: only add non-black pixels 
     }
   }
   SEGMENT.blur(SEGMENT.custom2>>5);
@@ -5893,26 +6114,33 @@ void mode_2DPolarLights(void) {        // By: Kostyantyn Matviyevskyy  https://e
 
   const int cols = SEG_W;
   const int rows = SEG_H;
+  const int rows2 = (rows+1) / 2;
 
   if (SEGENV.call == 0) {
     SEGMENT.fill(BLACK);
     SEGENV.step = 0;
   }
 
-  float adjustHeight = (float)map(rows, 8, 32, 28, 12); // maybe use mapf() ???
-  unsigned adjScale = map(cols, 8, 64, 310, 63);
-  unsigned _scale = map(SEGMENT.intensity, 0, 255, 30, adjScale);
-  int _speed = map(SEGMENT.speed, 0, 255, 128, 16);
+  // size-based mappings
+  float adjustHeight = (rows > 32) ? 12.0f * 32.0f / rows : mapf(max(rows, 8), 8, 32, 28, 12); // scale height inversely for larger matrices
+  unsigned adjustHeight256 = adjustHeight * 256.0f;                                            // speedup for in inner loop
 
+  unsigned adjScale = (cols > 64) ? (112 * 64) / cols : map(max(cols, 8), 8, 64, 310, 63);     // reduced scaling on larger matrices
+  adjScale          = constrain(adjScale, 31, 310);                                            // keep scale in a meaningful range
+  unsigned rowScale = map(SEGMENT.intensity, 0, 255, (rows <= 48) ? 30 : 18, adjScale);        // extended range on larger matrices
+  int speedScale    = map(SEGMENT.speed, 0, 255, (cols <= 48) ? 128 : 196, 16);                // slightly slow down on larger matrices
+
+  unsigned pixelCount = SEGENV.step;
   for (int x = 0; x < cols; x++) {
     for (int y = 0; y < rows; y++) {
-      SEGENV.step++;
-      uint8_t palindex = qsub8(perlin8((SEGENV.step%2) + x * _scale, y * 16 + SEGENV.step % 16, SEGENV.step / _speed), fabsf((float)rows / 2.0f - (float)y) * adjustHeight);
+      pixelCount++;
+      uint8_t palindex = qsub8(perlin8((pixelCount%2) + x * rowScale, y * 16 + pixelCount % 16, pixelCount / speedScale), unsigned(abs(rows2 - y) * adjustHeight256) >> 8);
       uint8_t palbrightness = palindex;
       if(SEGMENT.check1) palindex = 255 - palindex; //flip palette
       SEGMENT.setPixelColorXY(x, y, SEGMENT.color_from_palette(palindex, false, false, 255, palbrightness));
     }
   }
+  SEGENV.step += min(768, cols*rows); // limit speed to match original effect at 32x24
 } // mode_2DPolarLights()
 static const char _data_FX_MODE_2DPOLARLIGHTS[] PROGMEM = "Polar Lights@!,Scale,,,,Flip Palette;;!;2;pal=71";
 
@@ -6004,8 +6232,12 @@ void mode_2DSunradiation(void) {                   // By: ldirko https://editor.
   const int cols = SEG_W;
   const int rows = SEG_H;
 
-  if (!SEGENV.allocateData(sizeof(byte)*(cols+2)*(rows+2))) FX_FALLBACK_STATIC; //allocation failed
-  byte *bump = reinterpret_cast<byte*>(SEGENV.data);
+  if (!SEGENV.allocateData(sizeof(int8_t)*(cols+2)*(rows+2))) FX_FALLBACK_STATIC; //allocation failed
+  int8_t *bump = reinterpret_cast<int8_t*>(SEGENV.data);
+
+  const int minSize = min(cols, rows);
+  const int magnify = (minSize <= 32) ? 8 : (minSize < 64) ? 46 : 56; // original effect used 8
+  int downscale = (minSize > 42) ? (minSize > 63) ? 2 : 3 : 4;        // more detailed bumpmap for larger fixtures  - original effect used 4
 
   if (SEGENV.call == 0) {
     SEGMENT.fill(BLACK);
@@ -6016,7 +6248,7 @@ void mode_2DSunradiation(void) {                   // By: ldirko https://editor.
   uint8_t someVal = SEGMENT.speed/4;             // Was 25.
   for (int j = 0; j < (rows + 2); j++) {
     for (int i = 0; i < (cols + 2); i++) {
-      byte col = ((int16_t)perlin8(i * someVal, j * someVal, t) - 127) >> 2; // about +/- 32
+      int8_t col = ((int16_t)perlin8(i * someVal, j * someVal, t) - 127) / downscale;
       bump[index++] = col;
     }
   }
@@ -6028,12 +6260,12 @@ void mode_2DSunradiation(void) {                   // By: ldirko https://editor.
     int vlx = -(cols / 2 + 1);
     for (int x = 0; x < cols; x++) {
       ++vlx;
-      int nx = bump[x + yindex + 1] - bump[x + yindex - 1];
-      int ny = bump[x + yindex + (cols + 2)] - bump[x + yindex - (cols + 2)];
-      unsigned difx = abs8(vlx * 7 - nx);
-      unsigned dify = abs8(vly * 7 - ny);
+      int nx = int(bump[x + yindex + 1]) - int(bump[x + yindex - 1]);
+      int ny = int(bump[x + yindex + (cols + 2)]) - int(bump[x + yindex - (cols + 2)]);
+      unsigned difx = min(abs(vlx * 7 - nx), 255);  // abs8 does not work for numbers >127
+      unsigned dify = min(abs(vly * 7 - ny), 255);
       int temp = difx * difx + dify * dify;
-      int col = 255 - temp / 8; //8 its a size of effect
+      int col = 255 - temp / magnify; // size adjusts to matrix dimensions
       if (col < 0) col = 0;
       SEGMENT.setPixelColorXY(x, y, HeatColor(col / (3.0f-(float)(SEGMENT.intensity)/128.f)));
     }
@@ -6123,7 +6355,7 @@ static const char _data_FX_MODE_2DSPACESHIPS[] PROGMEM = "Spaceships@!,Blur,,,,S
 //     2D Crazy Bees   //
 /////////////////////////
 //// Crazy bees by stepko (c)12.02.21 [https://editor.soulmatelights.com/gallery/651-crazy-bees], adapted by Blaz Kristan (AKA blazoncek), improved by @dedehai
-#define MAX_BEES 5
+#define MAX_BEES 8
 void mode_2Dcrazybees(void) {
   if (!strip.isMatrix || !SEGMENT.is2D()) FX_FALLBACK_STATIC; // not a 2D set-up
 
@@ -6133,12 +6365,13 @@ void mode_2Dcrazybees(void) {
   byte n = MIN(MAX_BEES, (rows * cols) / 256 + 1);
 
   typedef struct Bee {
-    uint8_t posX, posY, aimX, aimY, hue;
-    int8_t deltaX, deltaY, signX, signY, error;
+    uint16_t posX, posY, aimX, aimY;
+    int16_t deltaX, deltaY, signX, signY, error;
+    uint8_t hue;
     void aimed(uint16_t w, uint16_t h) {
       //prng.setSeed(millis());
-      aimX   = prng.random8(0, w);
-      aimY   = prng.random8(0, h);
+      aimX   = prng.random16(0, w);
+      aimY   = prng.random16(0, h);
       hue    = prng.random8();
       deltaX = abs(aimX - posX);
       deltaY = abs(aimY - posY);
@@ -6153,15 +6386,17 @@ void mode_2Dcrazybees(void) {
 
   if (SEGENV.call == 0) {
     prng.setSeed(strip.now);
+    SEGENV.step = unsigned(strip.now - 1024);  // triggers immediate redraw without waiting
     for (size_t i = 0; i < n; i++) {
-      bee[i].posX = prng.random8(0, cols);
-      bee[i].posY = prng.random8(0, rows);
+      bee[i].posX = prng.random16(0, cols);
+      bee[i].posY = prng.random16(0, rows);
       bee[i].aimed(cols, rows);
     }
   }
 
-  if (strip.now > SEGENV.step) {
-    SEGENV.step = strip.now + (FRAMETIME * 16 / ((SEGMENT.speed>>4)+1));
+  unsigned waitTime = (FRAMETIME * 16 / ((SEGMENT.speed>>4)+1));  // use time difference to prevent freeze when time jumps
+  if (unsigned(strip.now - SEGENV.step) >= waitTime) {            // also catches strip.now < SEGENV.step (timebase jump or rollover)
+    SEGENV.step = strip.now;
     SEGMENT.fadeToBlackBy(32 + ((SEGMENT.check1*SEGMENT.intensity) / 25));
     SEGMENT.blur(SEGMENT.intensity / (2 + SEGMENT.check1 * 9), SEGMENT.check1);
     for (size_t i = 0; i < n; i++) {
@@ -6223,6 +6458,7 @@ void mode_2Dghostrider(void) {
   if (SEGENV.aux0 != cols || SEGENV.aux1 != rows) {
     SEGENV.aux0 = cols;
     SEGENV.aux1 = rows;
+    SEGENV.step = unsigned(strip.now - 1024);  // triggers immediate redraw without waiting
     lighter->angleSpeed = hw_random8(0,20) - 10;
     lighter->gAngle = hw_random16();
     lighter->Vspeed = 5;
@@ -6236,8 +6472,9 @@ void mode_2Dghostrider(void) {
     }
   }
 
-  if (strip.now > SEGENV.step) {
-    SEGENV.step = strip.now + 1024 / (cols+rows);
+  unsigned waitTime = max(2, 1024 / (cols+rows));        // use time difference to prevent freeze when time jumps
+  if (unsigned(strip.now - SEGENV.step) >= waitTime) {   // also catches strip.now < SEGENV.step (timebase jump or rollover)
+    SEGENV.step = strip.now;
 
     SEGMENT.fadeToBlackBy((SEGMENT.speed>>2)+64);
 
@@ -6394,9 +6631,9 @@ void mode_2Dscrollingtext(void) {
   if (useAMPM) {
     if (AmPmHour > 11) { AmPmHour -= 12; isitAM = false; }
     if (AmPmHour == 0) { AmPmHour  = 12; }
-    sprintf_P(sec, PSTR(" %2s"), (isitAM ? "AM" : "PM"));
+    strcpy_P(sec, isitAM ? " AM" : " PM");
   } else {
-    sprintf_P(sec, PSTR(":%02d"), second(localTime));
+    sprintf_P(sec, ":%02d", second(localTime));
   }
 
   // prepare text string from segment name
@@ -6404,7 +6641,7 @@ void mode_2Dscrollingtext(void) {
   if (SEGMENT.name) len = strlen(SEGMENT.name); // note: SEGMENT.name is limited to WLED_MAX_SEGNAME_LEN
   if (len == 0) {
     // fallback if empty segment name: display date and time "#MON #DD #YYYY #TIME"
-    sprintf_P(text, PSTR("%s %d, %d %d:%02d%s"), monthShortStr(month(localTime)), day(localTime), year(localTime), AmPmHour, minute(localTime), sec);
+    sprintf_P(text, "%s %d, %d %d:%02d%s", monthShortStr(month(localTime)), day(localTime), year(localTime), AmPmHour, minute(localTime), sec);
     fontManager.cacheNumbers(true); // cache all numbers when using clock to avoid frequent re-caching
   } else {
     size_t i = 0;
@@ -6424,22 +6661,22 @@ void mode_2Dscrollingtext(void) {
 
         // Process token
         char temp[32];
-        if      (!strncmp_P(token,PSTR("#DATE"),5))  sprintf_P(temp, zero?PSTR("%02d.%02d.%04d"):PSTR("%d.%d.%d"),   day(localTime),   month(localTime),  year(localTime));
-        else if (!strncmp_P(token,PSTR("#DDMM"),5))  sprintf_P(temp, zero?PSTR("%02d.%02d")     :PSTR("%d.%d"),      day(localTime),   month(localTime));
-        else if (!strncmp_P(token,PSTR("#MMDD"),5))  sprintf_P(temp, zero?PSTR("%02d/%02d")     :PSTR("%d/%d"),      month(localTime), day(localTime));
-        else if (!strncmp_P(token,PSTR("#TIME"),5))  sprintf_P(temp, zero?PSTR("%02d:%02d%s")   :PSTR("%2d:%02d%s"), AmPmHour,         minute(localTime), sec);
-        else if (!strncmp_P(token,PSTR("#HHMM"),5))  sprintf_P(temp, zero?PSTR("%02d:%02d")     :PSTR("%d:%02d"),    AmPmHour,         minute(localTime));
-        else if (!strncmp_P(token,PSTR("#YYYY"),5))  sprintf_P(temp,          PSTR("%04d")                 ,         year(localTime));
-        else if (!strncmp_P(token,PSTR("#MONL"),5))  sprintf  (temp,          ("%s")                       ,         monthStr(month(localTime)));
-        else if (!strncmp_P(token,PSTR("#DDDD"),5))  sprintf  (temp,          ("%s")                       ,         dayStr(weekday(localTime)));
-        else if (!strncmp_P(token,PSTR("#YY"),3))  { sprintf  (temp,          ("%02d")                     ,         year(localTime)%100); advance = 3; }
-        else if (!strncmp_P(token,PSTR("#HH"),3))  { sprintf  (temp, zero?    ("%02d")          :    ("%d"),         AmPmHour); advance = 3; }
-        else if (!strncmp_P(token,PSTR("#MM"),3))  { sprintf  (temp, zero?    ("%02d")          :    ("%d"),         minute(localTime)); advance = 3; }
-        else if (!strncmp_P(token,PSTR("#SS"),3))  { sprintf  (temp, zero?    ("%02d")          :    ("%d"),         second(localTime)); advance = 3; }
-        else if (!strncmp_P(token,PSTR("#MON"),4)) { sprintf  (temp,          ("%s")                       ,         monthShortStr(month(localTime))); advance = 4; }
-        else if (!strncmp_P(token,PSTR("#MO"),3))  { sprintf  (temp, zero?    ("%02d")          :    ("%d"),         month(localTime)); advance = 3; }
-        else if (!strncmp_P(token,PSTR("#DAY"),4)) { sprintf  (temp,          ("%s")                       ,         dayShortStr(weekday(localTime))); advance = 4; }
-        else if (!strncmp_P(token,PSTR("#DD"),3))  { sprintf  (temp, zero?    ("%02d")          :    ("%d"),         day(localTime)); advance = 3; }
+        if      (!strncmp_P(token,"#DATE",5))  sprintf_P(temp, zero?"%02d.%02d.%04d":"%d.%d.%d",   day(localTime),   month(localTime),  year(localTime));
+        else if (!strncmp_P(token,"#DDMM",5))  sprintf_P(temp, zero?"%02d.%02d"     :"%d.%d",      day(localTime),   month(localTime));
+        else if (!strncmp_P(token,"#MMDD",5))  sprintf_P(temp, zero?"%02d/%02d"     :"%d/%d",      month(localTime), day(localTime));
+        else if (!strncmp_P(token,"#TIME",5))  sprintf_P(temp, zero?"%02d:%02d%s"   :"%2d:%02d%s", AmPmHour,         minute(localTime), sec);
+        else if (!strncmp_P(token,"#HHMM",5))  sprintf_P(temp, zero?"%02d:%02d"     :"%d:%02d",    AmPmHour,         minute(localTime));
+        else if (!strncmp_P(token,"#YYYY",5))  sprintf_P(temp,          "%04d"                 ,         year(localTime));
+        else if (!strncmp_P(token,"#MONL",5))  strlcpy  (temp, monthStr(month(localTime)), sizeof(temp));
+        else if (!strncmp_P(token,"#DDDD",5))  strlcpy  (temp, dayStr(weekday(localTime)), sizeof(temp));
+        else if (!strncmp_P(token,"#YY",3))  { sprintf  (temp,          ("%02d")                     ,         year(localTime)%100); advance = 3; }
+        else if (!strncmp_P(token,"#HH",3))  { sprintf  (temp, zero?    ("%02d")          :    ("%d"),         AmPmHour); advance = 3; }
+        else if (!strncmp_P(token,"#MM",3))  { sprintf  (temp, zero?    ("%02d")          :    ("%d"),         minute(localTime)); advance = 3; }
+        else if (!strncmp_P(token,"#SS",3))  { sprintf  (temp, zero?    ("%02d")          :    ("%d"),         second(localTime)); advance = 3; }
+        else if (!strncmp_P(token,"#MON",4)) { strlcpy  (temp, monthShortStr(month(localTime)), sizeof(temp)); advance = 4; }
+        else if (!strncmp_P(token,"#MO",3))  { sprintf  (temp, zero?    ("%02d")          :    ("%d"),         month(localTime)); advance = 3; }
+        else if (!strncmp_P(token,"#DAY",4)) { strlcpy  (temp, dayShortStr(weekday(localTime)), sizeof(temp)); advance = 4; }
+        else if (!strncmp_P(token,"#DD",3))  { sprintf  (temp, zero?    ("%02d")          :    ("%d"),         day(localTime)); advance = 3; }
         else { temp[0] = '#'; temp[1] = '\0'; zero = false; advance = 1; } // Unknown token, just copy the #
 
         if(zero) advance++; // skip the '0' suffix
@@ -6493,6 +6730,8 @@ void mode_2Dscrollingtext(void) {
     }
   }
   totalTextWidth -= letterSpacing; // remove spacing after last character
+  const uint32_t scrollInterval = map(SEGMENT.speed, 0, 255, 250, 50);
+  const bool scrollStepDue = strip.now - SEGENV.step >= scrollInterval;
 
   // y-offset calculation
   int yoffset = map(SEGMENT.intensity, 0, 255, -rows / 2, rows / 2);
@@ -6509,7 +6748,7 @@ void mode_2Dscrollingtext(void) {
   }
 
   // scroll step (AUX0 is current scrolling offset)
-  if (SEGENV.step < strip.now) {
+  if (scrollStepDue) {
     if (totalTextWidth > cols) {
       if (SEGMENT.check3) { // reverse direction
         if (SEGENV.aux0 == 0) SEGENV.aux0 = totalTextWidth + cols - 1;
@@ -6521,7 +6760,7 @@ void mode_2Dscrollingtext(void) {
       SEGENV.aux0 = (cols + totalTextWidth) / 2; // text fits, position it at the center
     }
     ++SEGENV.aux1 &= 0xFF; // color shift
-    SEGENV.step = strip.now + map(SEGMENT.speed, 0, 255, 250, 50);
+    SEGENV.step = strip.now;
   }
 
   SEGMENT.fade_out(255 - (SEGMENT.custom1>>4));  // trail
@@ -6627,8 +6866,8 @@ void mode_2Dplasmarotozoom() {
     float u1 = i * kosinus;
     float v1 = i * sinus;
     for (int j = 0; j < rows; j++) {
-        byte u = abs8(u1 - j * sinus) % cols;
-        byte v = abs8(v1 + j * kosinus) % rows;
+        size_t u = abs(int(u1 - j * sinus)) % cols;
+        size_t v = abs(int(v1 + j * kosinus)) % rows;
         SEGMENT.setPixelColorXY(i, j, SEGMENT.color_from_palette(plasma[v*cols+u], false, PALETTE_SOLID_WRAP, 255));
     }
   }
@@ -6838,7 +7077,7 @@ void mode_gravcenter_base(unsigned mode) {
   if(mode == 2) offset = 0;  // Gravimeter
   if (tempsamp >= gravcen->topLED + offset) gravcen->topLED = tempsamp-offset;
   else if (gravcen->gravityCounter % gravity == 0) gravcen->topLED--;
-  
+
   if(mode == 1) {  //Gravcentric
     for (int i=0; i<tempsamp; i++) {
       uint8_t index = segmentSampleAvg*24+strip.now/200;
@@ -6853,7 +7092,15 @@ void mode_gravcenter_base(unsigned mode) {
   else if(mode == 2) { //Gravimeter
     for (int i=0; i<tempsamp; i++) {
       uint8_t index = perlin8(i*segmentSampleAvg+strip.now, 5000+i*segmentSampleAvg);
-      SEGMENT.setPixelColor(i, color_blend(SEGCOLOR(1), SEGMENT.color_from_palette(index, false, PALETTE_SOLID_WRAP, 0), uint8_t(segmentSampleAvg*8)));
+      int16_t blend = int16_t(segmentSampleAvg * 8.0f);
+      int16_t overflow = 0;
+      if (blend > 255) { overflow = blend - 255; blend = 255; }
+      CRGBW color = color_blend(SEGCOLOR(1), SEGMENT.color_from_palette(index, false, PALETTE_SOLID_WRAP, 0), uint8_t(blend));
+      if (overflow > 0) {
+        CRGBW addColor = fast_color_scale(color, overflow);
+        color.r += addColor.r; color.g += addColor.g; color.b += addColor.b; color.w += addColor.w; // note: we want colors to overflow so cant use color_add()
+      }
+      SEGMENT.setPixelColor(i, color);
     }
     if (gravcen->topLED > 0) {
       SEGMENT.setPixelColor(gravcen->topLED, SEGMENT.color_from_palette(strip.now, false, PALETTE_SOLID_WRAP, 0));
@@ -7553,10 +7800,14 @@ void mode_2DGEQ(void) { // By Will Tatam. Code reduction by Ewoud Wijma.
   um_data_t *um_data = getAudioData();
   uint8_t *fftResult = (uint8_t*)um_data->u_data[2];
 
-  if (SEGENV.call == 0) for (int i=0; i<cols; i++) previousBarHeight[i] = 0;
+  if (SEGENV.call == 0) {
+    for (int i=0; i<cols; i++) previousBarHeight[i] = 0;
+    SEGMENT.fill(BLACK);
+    SEGENV.step = 0;
+  }
 
   bool rippleTime = false;
-  if (strip.now - SEGENV.step >= (256U - SEGMENT.intensity)) {
+  if (unsigned(strip.now - SEGENV.step) >= (256U - SEGMENT.intensity)) {
     SEGENV.step = strip.now;
     rippleTime = true;
   }
@@ -7575,7 +7826,8 @@ void mode_2DGEQ(void) { // By Will Tatam. Code reduction by Ewoud Wijma.
     }
     band = constrain(band, 0, 15);
     unsigned colorIndex = band * 17;
-    int barHeight  = map(fftResult[band], 0, 255, 0, rows); // do not subtract -1 from rows here
+    unsigned barHeight  = map(fftResult[band], 0, 255, 0, rows); // do not subtract -1 from rows here
+    if (barHeight > rows) barHeight = rows;                      // map() can overshoot
     if (barHeight > previousBarHeight[x]) previousBarHeight[x] = barHeight; //drive the peak up
 
     uint32_t ledColor = BLACK;
@@ -7586,7 +7838,8 @@ void mode_2DGEQ(void) { // By Will Tatam. Code reduction by Ewoud Wijma.
       ledColor = SEGMENT.color_from_palette(colorIndex, false, PALETTE_SOLID_WRAP, 0);
       SEGMENT.setPixelColorXY(x, rows-1 - y, ledColor);
     }
-    if (previousBarHeight[x] > 0)
+    if ((SEGMENT.intensity < 255) && (previousBarHeight[x] > 0) && (previousBarHeight[x] < rows))  // avoid flickering, hide ripple when decay=255
+      //ledColor = SEGMENT.color_from_palette(colorIndex, false, PALETTE_SOLID_WRAP, 0); // uncomment to avoid black peak pixel
       SEGMENT.setPixelColorXY(x, rows - previousBarHeight[x], (SEGCOLOR(2) != BLACK) ? SEGCOLOR(2) : ledColor);
 
     if (rippleTime && previousBarHeight[x]>0) previousBarHeight[x]--;    //delay/ripple effect
@@ -7649,7 +7902,7 @@ static const char _data_FX_MODE_2DFUNKYPLANK[] PROGMEM = "Funky Plank@Scroll spe
 /////////////////////////
 //     2D Akemi        //
 /////////////////////////
-static uint8_t akemi[] PROGMEM = {
+static const uint8_t akemi[] PROGMEM = {
   0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
   0,0,0,0,0,0,0,0,0,0,0,0,0,2,2,2,2,2,2,0,0,0,0,0,0,0,0,0,0,0,0,0,
   0,0,0,0,0,0,0,0,0,0,0,2,2,3,3,3,3,3,3,2,2,0,0,0,0,0,0,0,0,0,0,0,
@@ -7686,6 +7939,11 @@ static uint8_t akemi[] PROGMEM = {
 
 void mode_2DAkemi(void) {
   if (!strip.isMatrix || !SEGMENT.is2D()) FX_FALLBACK_STATIC; // not a 2D set-up
+  #ifdef ARDUINO_ARCH_ESP32
+  if (!SEGENV.allocateData(sizeof(akemi))) FX_FALLBACK_STATIC; // allocation failed
+  uint8_t* akemiRam = reinterpret_cast<uint8_t*>(SEGENV.data);
+  if (SEGENV.call == 0) memcpy_P(akemiRam, akemi, sizeof(akemi));
+  #endif
 
   const int cols = SEG_W;
   const int rows = SEG_H;
@@ -7709,7 +7967,11 @@ void mode_2DAkemi(void) {
     CRGB soundColor = CRGB::Orange;
     CRGB faceColor  = CRGB(SEGMENT.color_wheel(counter));
     CRGB armsAndLegsColor = CRGB(SEGCOLOR(1) > 0 ? SEGCOLOR(1) : 0xFFE0A0); //default warmish white 0xABA8FF; //0xFF52e5;//
+    #ifdef ARDUINO_ARCH_ESP32
+    uint8_t ak = akemiRam[((y * 32)/rows) * 32 + (x * 32)/cols]; // akemi[(y * 32)/rows][(x * 32)/cols]
+    #else
     uint8_t ak = pgm_read_byte_near(akemi + ((y * 32)/rows) * 32 + (x * 32)/cols); // akemi[(y * 32)/rows][(x * 32)/cols]
+    #endif
     switch (ak) {
       case 3: armsAndLegsColor.r *= lightFactor;  armsAndLegsColor.g *= lightFactor;  armsAndLegsColor.b *= lightFactor;  color = armsAndLegsColor; break; //light arms and legs 0x9B9B9B
       case 2: armsAndLegsColor.r *= normalFactor; armsAndLegsColor.g *= normalFactor; armsAndLegsColor.b *= normalFactor; color = armsAndLegsColor; break; //normal arms and legs 0x888888
@@ -7967,7 +8229,7 @@ void mode_2Doctopus() {
       for (int y = 0; y < rows; y++) {
         int dx = (x - C_X);
         int dy = (y - C_Y);
-        rMap[XY(x, y)].angle  = int(40.7436f * atan2_t(dy, dx));  // avoid 128*atan2()/PI
+        rMap[XY(x, y)].angle  = (atan2_16(dy, dx) + 128u) >> 8;
         rMap[XY(x, y)].radius = sqrtf(dx * dx + dy * dy) * mapp; //thanks Sutaburosu
       }
     }
@@ -9795,7 +10057,7 @@ void mode_particleFireworks1D(void) {
       PartSys->sources[0].minLife = 180;
       PartSys->sources[0].maxLife = SEGMENT.check2 ? 700 : 240; // exhaust particle life
       PartSys->sources[0].source.x = SEGENV.aux0 * PartSys->maxX; // start from bottom or top
-      uint32_t speed = sqrt((gravity * ((PartSys->maxX >> 2) + hw_random16(PartSys->maxX >> 1))) >> 4); // set speed such that rocket explods in frame
+      uint32_t speed = sqrtf((gravity * ((PartSys->maxX >> 2) + hw_random16(PartSys->maxX >> 1))) >> 4); // set speed such that rocket explods in frame
       PartSys->sources[0].source.vx = min(speed, (uint32_t)127);
       PartSys->sources[0].source.ttl = 4000;
       PartSys->sources[0].sat = 30; // low saturation exhaust
@@ -9966,14 +10228,15 @@ void mode_particleHourglass(void) {
   PartSys->updateSystem(); // update system properties (dimensions and data pointers)
   settingTracker = reinterpret_cast<uint32_t *>(PartSys->PSdataEnd);  //assign data pointer
   direction = reinterpret_cast<bool *>(PartSys->PSdataEnd + 4);  //assign data pointer
-  PartSys->setUsedParticles(1 + ((SEGMENT.intensity * 255) >> 8));
+  const bool fillMode = SEGMENT.intensity == 0; // fill mode drops the particle from outside, filling up the strip
+  PartSys->setUsedParticles(fillMode ? 255 : 1 + ((SEGMENT.intensity * 255) >> 8));
   PartSys->setMotionBlur(SEGMENT.custom2); // anable motion blur
   PartSys->setGravity(map(SEGMENT.custom3, 0, 31, 1, 30));
   PartSys->enableParticleCollisions(true, 64); // hardness value (found by experimentation on different settings)
 
   uint32_t colormode = SEGMENT.custom1 >> 5; // 0-7
 
-  if (SEGMENT.intensity != *settingTracker) { // initialize
+  if (SEGMENT.call == 0 || SEGMENT.intensity != *settingTracker) { // initialize
     *settingTracker = SEGMENT.intensity;
     for (uint32_t i = 0; i < PartSys->usedParticles; i++) {
       PartSys->particleFlags[i].reversegrav = true; // resting particles dont fall
@@ -10031,7 +10294,10 @@ void mode_particleHourglass(void) {
       PartSys->particleFlags[i].collide = true;
       PartSys->particleFlags[i].perpetual = true;
       PartSys->particles[i].ttl = 260;
-      PartSys->particles[i].x = calcTargetPos(i);
+      if (fillMode)
+        PartSys->particles[i].x = PartSys->maxX << 2; // place far outside, we bring them in when dropped
+      else
+        PartSys->particles[i].x = calcTargetPos(i);
       PartSys->particleFlags[i].fixed = true;
     }
   }
@@ -10046,8 +10312,12 @@ void mode_particleHourglass(void) {
       if (SEGENV.aux0 < PartSys->usedParticles) {
         PartSys->particleFlags[SEGENV.aux0].reversegrav = *direction; // let this particle fall or rise
         PartSys->particleFlags[SEGENV.aux0].fixed = false; // unpin
+        if (fillMode) {
+          int dropPosition = PartSys->particleFlags[SEGENV.aux0].reversegrav ? -5 * PS_P_RADIUS_1D : PartSys->maxX + 5 * PS_P_RADIUS_1D;
+          PartSys->particles[SEGENV.aux0].x = dropPosition; // place just outside the strip so particle moves into view
+        }
       }
-      else { // overflow
+      else { // last particle has been dropped
         *direction = !(*direction); // flip direction
         SEGENV.aux1 = (SEGMENT.check2) * SEGMENT.vLength() + 100; // set restart countdown, make it short if auto start is unchecked
       }
@@ -10942,6 +11212,94 @@ void mode_slow_transition(void) {
 }
 static const char _data_FX_MODE_SLOW_TRANSITION[] PROGMEM = "Slow Transition@Time (min),,,,,,Sweep;!;!;1;pal=2,sx=0,ix=0";
 
+
+// Xmas Twinkle
+// by Nick Pisarro, Jr. (PR #4843) rewritten and enhanced by DedeHai
+// mimics classic bimetallic strip driven christmas twinkling lights
+typedef struct {
+  int16_t nextEvent;        // ms until next on/off flip (may dip below 0 while catching up)
+  uint8_t colorIdx;         // palette index for this light
+  uint8_t isOn   : 1;       // on or off state
+  uint8_t cycleQ : 7;       // this light's max cycle = 200 + cycleQ * 80 ms
+} TwinkleLight;
+
+// distribution of per-light max cycle (10 buckets, each sums to 100%): mostly short, some very long
+static const uint8_t PROGMEM twFast[10] = { 23,20,12,10,6,2,2,2,5,18 };
+static const uint8_t PROGMEM twSlow[10] = { 0,0,0,0,0,11,14,17,24,34 };
+
+// upper bound for a light's next on- or off-time, scaled by the duty slider (custom1):
+// below 128 shortens on-times, above 128 shortens off-times. Default 43 gives on-times up to ~maxC/3.
+static uint16_t twMaxCycle(const TwinkleLight& light) {
+  int scale = light.isOn ? min((int)SEGMENT.custom1, 128) : min(256 - (int)SEGMENT.custom1, 128);
+  return ((200 + light.cycleQ * 80) * scale) >> 7;
+}
+
+// Roll a quantized per-light max cycle: pick a table (by speed), subtract bucket weight until an index is determined, cycle depends on that index
+static uint8_t twRollCycle(uint8_t speed) {
+  int slow = 255 - speed; // below speeds of 64 favors twSlow table
+  const uint8_t* tbl = hw_random8() < (slow - 192) * 4 ? twSlow : twFast;
+  uint8_t r = hw_random(100);
+  uint8_t i = 0;
+  uint8_t w;
+  while (r >= (w = pgm_read_byte(tbl + i)) && i < 9) { r -= w; i++; } // index determined by bucket weights
+  return (1000 + slow * 35) * ((i << 8) + hw_random8()) / 204800;     // 0..maxT ms, in 80 ms steps
+}
+
+void mode_XmasTwinkle(void) {
+  uint16_t numLights = max(1, (int)SEGLEN * SEGMENT.intensity / 255);
+  if (!SEGENV.allocateData(sizeof(TwinkleLight) * numLights)) return mode_static();
+  TwinkleLight* lights = (TwinkleLight*)SEGENV.data;
+
+  bool init = SEGMENT.call == 0 || SEGMENT.aux0 != numLights;      // first run or light count changed
+  bool speedChanged = SEGMENT.aux1 != SEGMENT.speed;
+  uint32_t interval = strip.now - SEGMENT.step;                    // unsigned math survives rollover
+  if (init || interval > 1500) interval = 0;                       // ignore long gaps (time jumps)
+
+  bool storedColor = SEGMENT.check1 || SEGMENT.custom2 == 255;     // use per-twinkler stored random index
+  uint32_t colorspread = 256 + (numLights >> 2) * SEGMENT.custom2; // spread palette (0 = spread palette across the strip, higher = repeat)
+
+  uint8_t fade = SEGMENT.custom3;
+  uint32_t rate = fade ? (interval * 12 + fade + 1) / (fade + 2) : 0; // ~160 ms..2 s cool-down (0 = hard on/off)
+  uint8_t fadeOn  = min((uint32_t)255, rate << 2);                    // fast fade-in
+  uint8_t fadeOff = min((uint32_t)255, rate);                         // slower fade-out (incandescent filament after-glow)
+
+  if (init || !fade) SEGMENT.fill(BLACK);
+
+  for (int i = 0; i < numLights; i++) {
+    TwinkleLight& twinkle = lights[i];
+    if (init || speedChanged) twinkle.cycleQ = twRollCycle(SEGMENT.speed);
+    if (init) {
+      twinkle.colorIdx = hw_random8();
+      twinkle.isOn = 0; // start off, first turn-on is spread over cycle
+      twinkle.nextEvent = hw_random(200 + twinkle.cycleQ * 80);
+    }
+
+    int32_t t = twinkle.nextEvent - (int32_t)interval;
+    if (t <= 0) {
+      twinkle.isOn = !twinkle.isOn; // toggle on/off state
+      uint16_t minCycle = twinkle.isOn ? 100 : 500;
+      uint16_t delay = hw_random16(minCycle, max(minCycle, twMaxCycle(twinkle)));
+      if (twinkle.isOn && SEGMENT.check1) twinkle.colorIdx = hw_random8();
+      t += delay;
+      if (hw_random(20000) < delay) twinkle.cycleQ = twRollCycle(SEGMENT.speed);  // new "character" every ~20 s on average
+    }
+    twinkle.nextEvent = t;
+
+    // filament lamp fade emulation (fast fade-in, slow after glow fade out)
+    if (twinkle.isOn || fade) {
+      uint16_t px = i * SEGLEN / numLights;
+      uint32_t col = twinkle.isOn ? ColorFromPalette(SEGPALETTE, storedColor ? twinkle.colorIdx : (uint8_t)(i * colorspread / numLights)) : BLACK;
+      if (fade) col = color_blend(SEGMENT.getPixelColor(px), col, twinkle.isOn ? fadeOn : fadeOff);
+      SEGMENT.setPixelColor(px, col);
+    }
+  }
+  // update state
+  SEGMENT.aux0 = numLights;
+  SEGMENT.step = strip.now;
+  SEGMENT.aux1 = SEGMENT.speed;
+}
+static const char _data_FX_MODE_XMASTWINKLE[] PROGMEM = "Xmas Twinkle@!,Density,Duty Cycle,Pattern,Glow,Random;;!;01;m12=0,c1=43,c2=255,c3=0";
+
 //////////////////////////////////////////////////////////////////////////////////////////
 // mode data
 static const char _data_RESERVED[] PROGMEM = "RSVD";
@@ -10965,6 +11323,8 @@ uint8_t WS2812FX::addEffect(uint8_t id, mode_ptr mode_fn, const char *mode_name)
     if (_modeCount < _mode.size()) _modeCount++;
     return _mode.size() - 1;
   } else {
+    DEBUG_PRINT("WARNING: effect list full, could not add effect: ");
+    DEBUG_PRINTLN(FPSTR(mode_name));
     return 255; // The vector is full so return 255
   }
 }
@@ -11106,6 +11466,7 @@ void WS2812FX::setupEffectData() {
   addEffect(FX_MODE_DYNAMIC_SMOOTH, &mode_dynamic_smooth, _data_FX_MODE_DYNAMIC_SMOOTH);
   addEffect(FX_MODE_PACMAN, &mode_pacman, _data_FX_MODE_PACMAN);
   addEffect(FX_MODE_SLOW_TRANSITION, &mode_slow_transition, _data_FX_MODE_SLOW_TRANSITION);
+  addEffect(FX_MODE_XMASTWINKLE, &mode_XmasTwinkle, _data_FX_MODE_XMASTWINKLE);
 
   // --- 1D audio effects ---
   addEffect(FX_MODE_PIXELS, &mode_pixels, _data_FX_MODE_PIXELS);
@@ -11136,6 +11497,7 @@ void WS2812FX::setupEffectData() {
   addEffect(FX_MODE_WAVESINS, &mode_wavesins, _data_FX_MODE_WAVESINS);
   addEffect(FX_MODE_ROCKTAVES, &mode_rocktaves, _data_FX_MODE_ROCKTAVES);
   addEffect(FX_MODE_SHIMMER, &mode_shimmer, _data_FX_MODE_SHIMMER);
+  addEffect(FX_MODE_MORSECODE, &mode_morsecode, _data_FX_MODE_MORSECODE);
 
   // --- 2D  effects ---
 #ifndef WLED_DISABLE_2D
@@ -11152,6 +11514,8 @@ void WS2812FX::setupEffectData() {
   addEffect(FX_MODE_2DDRIFTROSE, &mode_2Ddriftrose, _data_FX_MODE_2DDRIFTROSE);
   addEffect(FX_MODE_2DDISTORTIONWAVES, &mode_2Ddistortionwaves, _data_FX_MODE_2DDISTORTIONWAVES);
   addEffect(FX_MODE_2DGEQ, &mode_2DGEQ, _data_FX_MODE_2DGEQ); // audio
+
+  addEffect(FX_MODE_2DANALOGCLOCK, &mode_2DAnalogClock, _data_FX_MODE_2DANALOGCLOCK);
   addEffect(FX_MODE_2DNOISE, &mode_2Dnoise, _data_FX_MODE_2DNOISE);
   addEffect(FX_MODE_2DFIRENOISE, &mode_2Dfirenoise, _data_FX_MODE_2DFIRENOISE);
   addEffect(FX_MODE_2DSQUAREDSWIRL, &mode_2Dsquaredswirl, _data_FX_MODE_2DSQUAREDSWIRL);

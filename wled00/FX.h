@@ -311,7 +311,6 @@ extern byte realtimeMode;           // used in getMappedPixelIndex()
 #define FX_MODE_GRAVFREQ               158
 #define FX_MODE_DJLIGHT                159
 #define FX_MODE_2DFUNKYPLANK           160
-//#define FX_MODE_2DCENTERBARS           161
 #define FX_MODE_SHIMMER                161  // gap fill, non SR 1D effect
 #define FX_MODE_2DPULSER               162
 #define FX_MODE_BLURZ                  163
@@ -372,7 +371,11 @@ extern byte realtimeMode;           // used in getMappedPixelIndex()
 #define FX_MODE_PARTICLEGALAXY         217
 #define FX_MODE_COLORCLOUDS            218
 #define FX_MODE_SLOW_TRANSITION        219
-#define MODE_COUNT                     220
+#define FX_MODE_2DANALOGCLOCK          220  // new in 16.1
+#define FX_MODE_MORSECODE              221
+#define FX_MODE_XMASTWINKLE            222
+
+#define MODE_COUNT                     223
 
 
 #define TRANSITION_FADE            0x00  // universal
@@ -595,11 +598,11 @@ class Segment {
     , _capabilities(0)
     , _t(nullptr)
     {
-      DEBUGFX_PRINTF_P(PSTR("-- Creating segment: %p [%d,%d:%d,%d]\n"), this, (int)start, (int)stop, (int)startY, (int)stopY);
+      DEBUGFX_PRINTF_P("-- Creating segment: %p [%d,%d:%d,%d]\n", this, (int)start, (int)stop, (int)startY, (int)stopY);
       // allocate render buffer (always entire segment), prefer PSRAM if DRAM is running low. Note: impact on FPS with PSRAM buffer is low (<2% with QSPI PSRAM)
       pixels = static_cast<uint32_t*>(allocate_buffer(length() * sizeof(uint32_t), BFRALLOC_PREFER_PSRAM | BFRALLOC_NOBYTEACCESS | BFRALLOC_CLEAR));
       if (!pixels) {
-        DEBUGFX_PRINTLN(F("!!! Not enough RAM for pixel buffer !!!"));
+        DEBUGFX_PRINTLN("!!! Not enough RAM for pixel buffer !!!");
         extern byte errorFlag;
         errorFlag = ERR_NORAM_PX;
         stop = 0; // mark segment as inactive/invalid
@@ -611,10 +614,10 @@ class Segment {
 
     ~Segment() {
       #ifdef WLED_DEBUG
-      DEBUGFX_PRINTF_P(PSTR("-- Destroying segment: %p [%d,%d:%d,%d]"), this, (int)start, (int)stop, (int)startY, (int)stopY);
-      if (name) DEBUGFX_PRINTF_P(PSTR(" %s (%p)"), name, name);
-      if (data) DEBUGFX_PRINTF_P(PSTR(" %u->(%p)"), _dataLen, data);
-      DEBUGFX_PRINTF_P(PSTR(" T[%p]"), _t);
+      DEBUGFX_PRINTF_P("-- Destroying segment: %p [%d,%d:%d,%d]", this, (int)start, (int)stop, (int)startY, (int)stopY);
+      if (name) DEBUGFX_PRINTF_P(" %s (%p)", name, name);
+      if (data) DEBUGFX_PRINTF_P(" %u->(%p)", _dataLen, data);
+      DEBUGFX_PRINTF_P(" T[%p]", _t);
       DEBUGFX_PRINTLN();
       #endif
       clearName();
@@ -813,7 +816,6 @@ class Segment {
 // main "strip" class (108 bytes)
 class WS2812FX {
   typedef void (*mode_ptr)(); // pointer to mode function
-  typedef void (*show_callback)(); // pre show callback
   typedef struct ModeData {
     uint8_t     _id;   // mode (effect) id
     mode_ptr    _fcn;  // mode (effect) function
@@ -851,7 +853,6 @@ class WS2812FX {
       _segment_index(0),
       _mainSegment(0),
       _modeCount(MODE_COUNT),
-      _callback(nullptr),
       customMappingTable(nullptr),
       customMappingSize(0),
       _lastShow(0),
@@ -896,6 +897,14 @@ class WS2812FX {
       setupEffectData(),                          // add default effects to the list; defined in FX.cpp
       waitForIt();                                // wait until frame is over (service() has finished or time for 1 frame has passed)
 
+    inline void waitForBus() {                    // wait for bus output to finish (with timeout)
+    #if defined(CONFIG_IDF_TARGET_ESP32S2) || defined(CONFIG_IDF_TARGET_ESP32C3)
+      unsigned long waitStart = millis();
+      const unsigned long maxWait = 200;          // 200ms is enough for most situations and avoids long UI load delays if network outputs are used
+      while (!BusManager::canAllShow() && (millis() - waitStart < maxWait)) delay(1);
+    #endif
+    }
+
     void setRealtimePixelColor(unsigned i, uint32_t c);
     inline void setPixelColor(unsigned n, uint32_t c) const   { if (n < getLengthTotal()) _pixels[n] = c; }  // paints absolute strip pixel with index n and color c
     inline void resetTimebase()                               { timebase = 0UL - millis(); }
@@ -904,7 +913,6 @@ class WS2812FX {
     inline void setPixelColor(unsigned n, CRGB c) const       { setPixelColor(n, c.red, c.green, c.blue); }
     inline void fill(uint32_t c) const                        { for (size_t i = 0; i < getLengthTotal(); i++) setPixelColor(i, c); } // fill whole strip with color (inline)
     inline void trigger()                                     { _triggered = true; }  // Forces the next frame to be computed on all active segments.
-    inline void setShowCallback(show_callback cb)             { _callback = cb; }
     inline void setTransition(uint16_t t)                     { _transitionDur = t; } // sets transition time (in ms)
     inline void appendSegment(uint16_t sStart=0, uint16_t sStop=30, uint16_t sStartY = 0, uint16_t sStopY = 1)
                                                               { if (_segments.size() < getMaxSegments()) _segments.emplace_back(sStart,sStop,sStartY,sStopY); }
@@ -931,7 +939,7 @@ class WS2812FX {
     uint8_t getFirstSelectedSegId() const;
     uint8_t getLastActiveSegmentId() const;
     uint8_t getActiveSegsLightCapabilities(bool selectedOnly = false) const;
-    uint8_t addEffect(uint8_t id, mode_ptr mode_fn, const char *mode_name);         // add effect to the list; defined in FX.cpp;
+    uint8_t addEffect(uint8_t id, mode_ptr mode_fn, const char *mode_name);         // add effect to the list - mode_name must point to PROGMEM; defined in FX.cpp;
 
     inline uint8_t getBrightness() const    { return _brightness; }       // returns current strip brightness
     inline static constexpr unsigned getMaxSegments() { return MAX_NUM_SEGMENTS; }  // returns maximum number of supported segments (fixed value)
@@ -959,7 +967,7 @@ class WS2812FX {
     inline uint32_t getPixelColorNoMap(unsigned n) const { return (n < getLengthTotal()) ? _pixels[n] : 0; } // ignores mapping table
     inline uint32_t getLastShow() const             { return _lastShow; }                 // returns millis() timestamp of last strip.show() call
 
-    const char *getModeData(unsigned id = 0) const  { return (id && id < _modeCount) ? _modeData[id] : PSTR("Solid"); }
+    const char *getModeData(unsigned id = 0) const  { return (id && id < _modeCount) ? _modeData[id] : "Solid"; }
     inline const char **getModeDataSrc()            { return &(_modeData[0]); }           // vectors use arrays for underlying data
 
     Segment&        getSegment(unsigned id);
@@ -1042,8 +1050,6 @@ class WS2812FX {
     uint8_t                  _modeCount;
     std::vector<mode_ptr>    _mode;     // SRAM footprint: 4 bytes per element
     std::vector<const char*> _modeData; // mode (effect) name and its slider control data array
-
-    show_callback _callback;
 
     uint16_t* customMappingTable;
     uint16_t  customMappingSize;

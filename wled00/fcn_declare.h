@@ -296,8 +296,29 @@ void refreshNodeList();
 void sendSysInfoUDP();
 #ifndef WLED_DISABLE_ESPNOW
 void espNowSentCB(uint8_t* address, uint8_t status);
-void espNowReceiveCB(uint8_t* address, uint8_t* data, uint8_t len, signed int rssi, bool broadcast);
+void espNowReceiveCB(uint8_t* address, uint8_t* data, uint8_t msgLen, signed int rssi, bool broadcast);
 #endif
+
+// UDP helper for flushing the WiFiUDP rx buffer - required on ESP32
+// On ESP32, parsePacket() must be followed by a full buffer read() or by clear(). Otherwise the next packet will not be parsed and a subsequent parsePacket() returns 0.
+// Not needed on ESP8266: the next packet will simply discard the previous rx buffer.
+static inline void udpDropRXBuffer(WiFiUDP &myUDP) {
+  #ifdef ARDUINO_ARCH_ESP32
+    #if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 0, 0)
+      myUDP.clear();  // flush() is deprecated in arduino-esp32 3.x.y
+    #else
+      myUDP.flush();
+    #endif
+  #endif  
+}
+// UDP helper: start parsing, discard oversized messages
+static inline size_t udpParse(WiFiUDP& udpHandler, size_t maxBufSize) {
+  size_t result = udpHandler.parsePacket();
+  if (result > maxBufSize) {
+    udpDropRXBuffer(udpHandler); // drop message RX buffer
+    return 0;
+  } else return result;
+}
 
 //network.cpp
 bool initEthernet(); // result is informational
@@ -308,6 +329,7 @@ int  findWiFi(bool doScan = false);
 bool isWiFiConfigured();
 void installIPv6RABlocker();
 void WiFiEvent(WiFiEvent_t event);
+bool isLocalClient(const IPAddress& srcIP, const IPAddress& destIP, bool allowPrivateRanges = false);
 
 //um_manager.cpp
 typedef enum UM_Data_Types {
@@ -412,7 +434,7 @@ namespace UsermodManager {
 };
 
 // Register usermods by building a static list via a linker section
-#define REGISTER_USERMOD(x) DYNARRAY_MEMBER(Usermod*, usermods, um_##x, 1) = &x
+#define REGISTER_USERMOD(x) DYNARRAY_MEMBER(Usermod*, usermods, um_##x, 00001) = &x
 
 //usermod.cpp
 void userSetup();
@@ -429,7 +451,9 @@ void userLoop();
 #define inoise8 perlin8   // fastled legacy alias
 #define inoise16 perlin16 // fastled legacy alias
 #define hex2int(a) (((a)>='0' && (a)<='9') ? (a)-'0' : ((a)>='A' && (a)<='F') ? (a)-'A'+10 : ((a)>='a' && (a)<='f') ? (a)-'a'+10 : 0)
+String htmlEscape(const String& input);                               // returns an escaped HTML String
 [[gnu::pure]] int getNumVal(const String &req, uint16_t pos);
+void trimString(char* inOut); // removes leading and trailing spaces (in-place - do not use with PROGMEM or F() strings)
 void parseNumber(const char* str, byte &val, byte minv=0, byte maxv=255);
 bool getVal(JsonVariant elem, byte &val, byte vmin=0, byte vmax=255); // getVal supports inc/decrementing and random ("X~Y(r|[w]~[-][Z])" form)
 [[gnu::pure]] bool getBoolVal(const JsonVariant &elem, bool dflt);
@@ -437,6 +461,7 @@ bool updateVal(const char* req, const char* key, byte &val, byte minv=0, byte ma
 size_t printSetFormCheckbox(Print& settingsScript, const char* key, int val);
 size_t printSetFormValue(Print& settingsScript, const char* key, int val);
 size_t printSetFormValue(Print& settingsScript, const char* key, const char* val);
+size_t printEscapedString(Print& out, const char* str); // contents of a double-quoted JS/JSON string literal
 size_t printSetFormIndex(Print& settingsScript, const char* key, int index);
 size_t printSetClassElementHTML(Print& settingsScript, const char* key, const int index, const char* val);
 void getWLEDhostname(char* hostname, size_t maxLen, bool preferMDNS=false); // maxLen = hostname buffer size including \0; if preferMDNSname=true, use mdns name (sanitized)
@@ -444,7 +469,7 @@ void prepareHostname(char* hostname, size_t maxLen);                        // l
 [[gnu::pure]] bool isAsterisksOnly(const char* str, byte maxLen);
 uint32_t utf8_decode(const char *s, uint8_t *len);
 size_t utf8_strlen(const char *s);
-bool requestJSONBufferLock(uint8_t moduleID=JSON_LOCK_UNKNOWN);
+bool requestJSONBufferLock(uint8_t moduleID=JSON_LOCK_UNKNOWN, bool wait=true); // wait: up to 250ms if the lock is taken
 void releaseJSONBufferLock();
 uint8_t extractModeName(uint8_t mode, const char *src, char *dest, uint8_t maxLen);
 uint8_t extractModeSlider(uint8_t mode, uint8_t slider, char *dest, uint8_t maxLen, uint8_t *var = nullptr);
@@ -566,6 +591,7 @@ float sin_approx(float theta); // uses integer math (converted to float), accura
 float cos_approx(float theta);
 float tan_approx(float x);
 float atan2_t(float y, float x);
+uint16_t atan2_16(int32_t y, int32_t x);
 float acos_t(float x);
 float asin_t(float x);
 template <typename T> T atan_t(T x);
@@ -593,6 +619,7 @@ void updateBaudRate(uint32_t rate);
 void initServer();
 void serveMessage(AsyncWebServerRequest* request, uint16_t code, const String& headl, const String& subl="", byte optionT=255);
 void serveJsonError(AsyncWebServerRequest* request, uint16_t code, uint16_t error);
+bool isTrustedSource(AsyncWebServerRequest *request, bool requireEvidence = false); // CSRF check for sensitive endpoints
 void serveSettings(AsyncWebServerRequest* request, bool post = false);
 void serveSettingsJS(AsyncWebServerRequest* request);
 
